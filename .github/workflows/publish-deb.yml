@@ -1,0 +1,91 @@
+name: Build & Publish syspulse .deb to Nexus (APT)
+on:
+  push:
+    branches: ["release"]
+  workflow_dispatch:
+
+env:
+  GO_VERSION: "1.21"
+  APT_DIST: stable
+  APT_COMPONENT: main
+
+jobs:
+  build-publish-verify:
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Build static Linux binary
+        working-directory: syspulse
+        run: |
+          mkdir -p ../dist
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o ../dist/syspulse .
+          file ../dist/syspulse || true
+
+      - name: Package as .deb
+        id: pack
+        run: |
+          set -euo pipefail
+          PKG=syspulse
+          VER=$(grep -oP 'const Version = "\K[0-9.]+' syspulse/main.go)   # версия из кода
+          ROOT=build/${PKG}_${VER}
+          mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin"
+          cp dist/syspulse "$ROOT/usr/bin/$PKG"
+          chmod 755 "$ROOT/usr/bin/$PKG"
+          {
+            echo "Package: $PKG"
+            echo "Version: $VER"
+            echo "Section: utils"
+            echo "Priority: optional"
+            echo "Architecture: amd64"
+            echo "Maintainer: DevOps Team <devops@example.com>"
+            echo "Description: Lightweight CLI tool for a system health snapshot"
+            echo " Reads /proc and reports uptime, load average and memory info."
+          } > "$ROOT/DEBIAN/control"
+          dpkg-deb --build --root-owner-group "$ROOT" "dist/${PKG}_${VER}_amd64.deb"
+          dpkg -I "dist/${PKG}_${VER}_amd64.deb"
+          echo "deb_path=dist/${PKG}_${VER}_amd64.deb" >> "$GITHUB_OUTPUT"
+
+      - name: Upload .deb to Nexus (APT deploy)
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+          DEB: ${{ steps.pack.outputs.deb_path }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error \
+            --user "$NEXUS_USER:$NEXUS_PASSWORD" \
+            -H "Content-Type: multipart/form-data" \
+            --data-binary "@${DEB}" \
+            "http://${NEXUS_HOST}:8081/repository/syspulse/"
+          echo "✅ ${DEB} deployed"
+
+      - name: Verify install via apt in clean Ubuntu
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+        run: |
+          set -euo pipefail
+          docker run --rm -e NEXUS_HOST -e DIST=${{ env.APT_DIST }} -e COMP=${{ env.APT_COMPONENT }} \
+            ubuntu:22.04 bash -c '
+              set -euo pipefail
+              echo "deb [trusted=yes] http://${NEXUS_HOST}:8081/repository/syspulse/ ${DIST} ${COMP}" \
+                > /etc/apt/sources.list.d/syspulse.list
+              apt-get update
+              apt-get install -y syspulse
+              dpkg -s syspulse | grep -E "^(Package|Version|Architecture)"
+              syspulse --version
+              syspulse
+            '
+
+      - name: Save .deb as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: syspulse-deb
+          path: dist/*.deb
+          retention-days: 7
